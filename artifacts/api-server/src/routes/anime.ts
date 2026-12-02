@@ -427,6 +427,12 @@ router.get("/anime/hls-proxy", async (req, res) => {
       res.set("Content-Type", isMp4 ? "video/mp4" : "video/MP2T");
       res.status(upstream.status); // preserve 206 Partial Content for range requests
       const nodeStream = Readable.fromWeb(upstream.body as any);
+      // Si el usuario cambia de episodio o adelanta, la conexión se corta a mitad
+      // del segmento. Sin este manejo el error del stream tumbaba la API completa.
+      nodeStream.on("error", () => {
+        if (!res.writableEnded) res.destroy();
+      });
+      res.on("close", () => nodeStream.destroy());
       nodeStream.pipe(res);
     }
   } catch (err) {

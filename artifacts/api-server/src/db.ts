@@ -14,6 +14,16 @@ const isLocalhost = connectionString?.includes("localhost") || connectionString?
 const pool = new Pool({
   connectionString: connectionString || undefined,
   ssl: connectionString && !isLocalhost ? { rejectUnauthorized: false } : false,
+  // Conexiones inactivas que Railway corta no deben quedar colgadas
+  idleTimeoutMillis: 30_000,
+  connectionTimeoutMillis: 10_000,
+  keepAlive: true,
+});
+
+// Sin este listener, cuando Postgres corta una conexión inactiva, `pg` emite un
+// evento "error" sin manejar y Node mata todo el proceso (la API se caía sola).
+pool.on("error", (err) => {
+  console.error("[db] conexión de Postgres perdida (se reconecta sola):", err?.message ?? err);
 });
 
 /**

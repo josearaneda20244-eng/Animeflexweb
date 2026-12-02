@@ -286,6 +286,15 @@ async function runMigrations() {
   logger.info("Migrations applied successfully");
 }
 
+// Red de seguridad: un error suelto (un stream de video cortado, una promesa sin
+// catch en un scraper) se registra en el log en vez de tumbar toda la API.
+process.on("unhandledRejection", (reason) => {
+  logger.error({ err: reason }, "unhandledRejection (la API sigue en pie)");
+});
+process.on("uncaughtException", (err) => {
+  logger.error({ err }, "uncaughtException (la API sigue en pie)");
+});
+
 const rawPort = process.env["PORT"] ?? "8080";
 
 const port = Number(rawPort);
@@ -294,17 +303,21 @@ if (Number.isNaN(port) || port <= 0) {
   throw new Error(`Invalid PORT value: "${rawPort}"`);
 }
 
+function startServer() {
+  app.listen(port, (err) => {
+    if (err) {
+      logger.error({ err }, "Error listening on port");
+      process.exit(1);
+    }
+    logger.info({ port }, "Server listening");
+  });
+}
+
+// Si la base de datos tarda en despertar, la API arranca igual (antes se apagaba
+// con exit(1) y Railway dejaba de reiniciarla tras 5 intentos).
 runMigrations()
-  .then(() => {
-    app.listen(port, (err) => {
-      if (err) {
-        logger.error({ err }, "Error listening on port");
-        process.exit(1);
-      }
-      logger.info({ port }, "Server listening");
-    });
-  })
+  .then(startServer)
   .catch((err) => {
-    logger.error({ err }, "Migration failed");
-    process.exit(1);
+    logger.error({ err }, "Migration failed — la API arranca igual");
+    startServer();
   });
