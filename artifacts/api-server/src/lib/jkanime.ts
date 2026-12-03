@@ -51,13 +51,24 @@ function slugify(title: string): string {
 
 function extractSeasonNumber(title: string): number | null {
   const match =
-    title.match(/\b(\d+)(?:st|nd|rd|th)?\s+season\b/i) ??
-    title.match(/\bseason\s+(\d+)\b/i) ??
-    title.match(/\btemporada\s+(\d+)\b/i);
+    title.match(/\b(\d+)(?:st|nd|rd|th|ra|da|ta|ma|a|o)?\s+(?:season|temporada)\b/i) ??
+    title.match(/\b(?:season|temporada)\s+(\d+)\b/i);
   if (match?.[1]) return parseInt(match[1], 10);
 
-  const wordMatch = title.match(/\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+season\b/i);
-  return wordMatch?.[1] ? ORDINAL_WORDS[wordMatch[1].toLowerCase()] ?? null : null;
+  const wordMatch = title.match(/\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|primera|segunda|tercera|cuarta|quinta)\s+(?:season|temporada)\b/i);
+  if (wordMatch?.[1]) {
+    const spanishOrdinals: Record<string, number> = { primera: 1, segunda: 2, tercera: 3, cuarta: 4, quinta: 5 };
+    const lower = wordMatch[1].toLowerCase();
+    return ORDINAL_WORDS[lower] ?? spanishOrdinals[lower] ?? null;
+  }
+  const trailingNum = title.trim().match(/\s+([2-9])$/);
+  if (trailingNum?.[1]) return parseInt(trailingNum[1], 10);
+  const romanMatch = title.trim().match(/\s+(II|III|IV|V)(?:\b|:|$)/);
+  if (romanMatch?.[1]) {
+    const romanMap: Record<string, number> = { II: 2, III: 3, IV: 4, V: 5 };
+    return romanMap[romanMatch[1]] ?? null;
+  }
+  return null;
 }
 
 function isFinalSeason(title: string): boolean {
@@ -261,7 +272,30 @@ function slugHasSchoolTerm(slug: string, term: number): boolean {
  * find a season marker (JKAnime sometimes doesn't include season in the slug).
  */
 function slugMatchesSpecificIntent(slug: string, titles: string[]): boolean {
-  if (!titles.some(hasSpecificSeasonIntent)) return true;
+  const wantsMovie = titles.some(t => /\b(?:movie|film|pel[ií]cula|gekijouban)\b/i.test(t));
+  const wantsOva = titles.some(t => /\b(?:ova|oad|special|especial)\b/i.test(t));
+  const slugIsMovie = /(?:^|-)(?:movie|pelicula|gekijouban)(?:-|$)/.test(slug);
+  const slugIsOva = /(?:^|-)(?:ova|oad|special|especial)(?:-|$)/.test(slug);
+  if (slugIsMovie && !wantsMovie) return false;
+  if (slugIsOva && !wantsOva) return false;
+
+  if (!titles.some(hasSpecificSeasonIntent)) {
+    // Season 1 requested: never accept Season 2+, Part 2+, Final Season, or sequel trailing numbers.
+    for (let s = 2; s <= 12; s += 1) {
+      if (slugHasSeason(slug, s)) return false;
+    }
+    if (slugHasFinalSeason(slug)) return false;
+    for (let p = 2; p <= 6; p += 1) {
+      if (slugHasPart(slug, p)) return false;
+    }
+    const trailingNumMatch = slug.match(/-(\d+)(?:-parte?-\d+)?$/);
+    if (trailingNumMatch) {
+      const trailingNum = trailingNumMatch[1];
+      const expectedHasNum = titles.some(t => new RegExp(`\\b${trailingNum}\\b`).test(t));
+      if (!expectedHasNum) return false;
+    }
+    return true;
+  }
 
   const season = extractRequestedSeason(titles);
   const finalSeason = titles.some(isFinalSeason);

@@ -55,6 +55,7 @@ const ANIZIP_API_URL = "https://api.ani.zip"
 const MANGADEX_API_URL = "https://api.mangadex.org"
 const MANGADEX_UPLOADS_URL = "https://uploads.mangadex.org"
 const ANIPUB_BASE_URL = "https://www.anipub.xyz"
+const ANIMEAV1_COM_BASE_URL = "https://animeav1.com"
 const ANIMEAV1_BASE_URL = "https://animeav1.eu"
 const ANIMEFLV_ES_BASE_URL = "https://animeflv.com.im"
 const JKANIME_BASE_URL = "https://jkanime.net"
@@ -63,8 +64,11 @@ const ANIME_FENIX_BASE_URL = "https://ww1.animefenix.vip"
 const LATANIME_BASE_URL = "https://latanime.org"
 
 // Series slug caches avoid repeating expensive search lookups across episodes
+const animeAv1ComSeriesCache = new Map<string, { slug: string; episodes: Set<number> }>()
+const animeAv1ComLookupInFlight = new Map<string, Promise<{ slug: string; episodes: Set<number> }>>()
 const jkAnimeSeriesUrlCache = new Map<string, string>()
 const jkAnimeSeriesLookupInFlight = new Map<string, Promise<string>>()
+const tioAnimeSeriesCache = new Map<string, string>()
 const latanimeSeriesUrlCache = new Map<string, string>()
 const latanimeSeriesLookupInFlight = new Map<string, Promise<string>>()
 export const mangaCoverCache = new Map<string, string>()
@@ -578,7 +582,13 @@ export function getAnimeAv1PlayerUrls(html: string): URL[] {
     const unique = new Map<string, URL>()
     for (const rawUrl of rawUrls) {
         try {
-            const parsed = new URL(rawUrl.replace(/(?:&amp;|&#0*38;)/gi, "&"))
+            let parsed = new URL(rawUrl.replace(/(?:&amp;|&#0*38;)/gi, "&"))
+            if (parsed.hostname === "animeav1.eu" && parsed.pathname.includes("admin-ajax.php")) {
+                const proxiedTarget = parsed.searchParams.get("url")
+                if (proxiedTarget) {
+                    parsed = new URL(proxiedTarget)
+                }
+            }
             if (parsed.protocol !== "https:" || !allowedHosts.has(parsed.hostname)) continue
             unique.set(parsed.href, parsed)
         } catch {
@@ -1663,26 +1673,136 @@ export function normalizeAnimeflexStream(
     return { number: episodeNumber, videoSources }
 }
 
-function normalizeStreamIdentity(value: string): string[] {
-    const normalized = value
-        .toLowerCase()
-        .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "")
-        .replace(/(\d+)(?:st|nd|rd|th)\b/g, "$1")
-        .replace(/\bii\b/g, "2")
-        .replace(/\biii\b/g, "3")
-        .replace(/\biv\b/g, "4")
-        .replace(/\bv\b/g, "5")
-        .replace(/[^a-z0-9]+/g, " ")
-        .trim()
+const MATCH_ROMAN: Record<string, number> = { ii: 2, iii: 3, iv: 4, v: 5, vi: 6, vii: 7, viii: 8, ix: 9 }
+const MATCH_ORDINALS: Record<string, number> = {
+    first: 1, second: 2, third: 3, fourth: 4, fifth: 5, sixth: 6, seventh: 7, eighth: 8,
+    primera: 1, segunda: 2, tercera: 3, cuarta: 4, quinta: 5, sexta: 6, septima: 7, octava: 8,
+}
+const MATCH_IGNORED = new Set([
+    "a", "an", "and", "de", "del", "el", "la", "las", "los", "no", "of", "the", "to", "tv",
+    "sub", "espanol", "castellano", "hd", "online",
+])
+const MATCH_MOVIE = new Set(["movie", "film", "pelicula", "gekijouban"])
+const MATCH_OVA = new Set(["ova", "oad", "ovas"])
+const MATCH_SPECIAL = new Set(["special", "specials", "especial", "especiales"])
 
-    const ignored = new Set(["a", "an", "and", "de", "del", "el", "la", "las", "los", "no", "of", "the", "to"])
-    return normalized.split(/\s+/).filter(token => (/^\d+$/.test(token) || token.length > 1) && !ignored.has(token))
+function toTitleWords(value: string): string[] {
+    const normalized = value
+        .replace(/&#8217;|&#8216;|&#0?39;/g, "'")
+        .replace(/&(?:#8211|#8212|ndash|mdash);/gi, " ")
+        .replace(/&(?:amp|#0?38);/gi, "&")
+        .replace(/&(?:quot|#0?34|#8220|#8221);/gi, " ")
+        .replace(/√/g, " root ")
+        .replace(/°/g, " degree ")
+        .replace(/['’]\s*$/, " prime ")
+        .replace(/×/g, " x ")
+        .normalize("NFKD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/['’]/g, "")
+        .replace(/[^a-z0-9]+/g, " ")
+        .replace(/\bre\s+zero\b/g, "rezero")
+        .trim()
+    return normalized ? normalized.split(" ") : []
+}
+
+function normalizeRomajiWord(token: string): string {
+    if (/^\d+$/.test(token)) return token
+    if (token === "wo") return "o"
+    return token.replace(/ou/g, "o").replace(/([aeiou])\1+/g, "$1")
+}
+
+function parseOrdinalWord(word: string | undefined): number {
+    if (!word) return Number.NaN
+    if (MATCH_ORDINALS[word] !== undefined) return MATCH_ORDINALS[word]
+    const match = word.match(/^(\d{1,2})(?:st|nd|rd|th|ra|da|ta|ma|a|o)$/i)
+    return match ? Number(match[1]) : Number.NaN
+}
+
+function parseAnimeTitleStrict(value: string) {
+    const words = toTitleWords(value)
+    let season: number | undefined
+    let isFinalSeason = false
+    let part = 1
+    let kind: "series" | "movie" | "ova" | "special" = "series"
+    const rest: string[] = []
+
+    for (let index = 0; index < words.length; index += 1) {
+        const word = words[index]
+        const next = words[index + 1]
+        const ordinal = parseOrdinalWord(word)
+
+        if ((word === "season" || word === "temporada" || word === "temp") && /^\d{1,2}$/.test(next ?? "")) {
+            season = Number(next)
+            index += 1
+        } else if ((word === "season" || word === "temporada" || word === "temp") && MATCH_ROMAN[next ?? ""]) {
+            season = MATCH_ROMAN[next]
+            index += 1
+        } else if (/^[st]([2-9])$/i.test(word) && index >= 1) {
+            season = Number(word.slice(1))
+        } else if (Number.isFinite(ordinal) && (next === "season" || next === "temporada")) {
+            season = ordinal
+            index += 1
+        } else if (word === "final" && (next === "season" || next === "temporada")) {
+            isFinalSeason = true
+            index += 1
+        } else if (Number.isFinite(ordinal) && (next === "part" || next === "parte" || next === "cour")) {
+            part = ordinal
+            index += 1
+        } else if ((word === "part" || word === "cour" || word === "parte") && (/^\d{1,2}$/.test(next ?? "") || MATCH_ROMAN[next ?? ""])) {
+            part = MATCH_ROMAN[next] ?? Number(next)
+            index += 1
+        } else if (MATCH_MOVIE.has(word)) {
+            kind = "movie"
+            if (/^\d{1,2}$/.test(next ?? "") && index + 2 < words.length) index += 1
+        } else if (MATCH_OVA.has(word)) {
+            kind = "ova"
+        } else if (MATCH_SPECIAL.has(word)) {
+            kind = "special"
+        } else {
+            rest.push(word)
+        }
+    }
+
+    if (season === undefined && !isFinalSeason) {
+        const last = rest.length - 1
+        if (kind !== "movie" && last >= 1 && /^[2-9]$/.test(rest[last])) {
+            season = Number(rest[last])
+            rest.splice(last, 1)
+        } else {
+            const roman = rest.findIndex((word, index) => index >= 1 && MATCH_ROMAN[word] !== undefined)
+            if (roman >= 1) {
+                season = MATCH_ROMAN[rest[roman]]
+                rest.splice(roman, 1)
+            }
+        }
+    }
+
+    return {
+        tokens: rest.filter(word => !MATCH_IGNORED.has(word)).map(normalizeRomajiWord),
+        season: season ?? 1,
+        hasExplicitSeason: season !== undefined,
+        isFinalSeason,
+        part,
+        kind,
+    }
 }
 
 function getStreamIdentityScore(candidate: string, expected: string): number {
-    const candidateTokens = normalizeStreamIdentity(candidate)
-    const expectedTokens = normalizeStreamIdentity(expected)
+    const left = parseAnimeTitleStrict(candidate)
+    const right = parseAnimeTitleStrict(expected)
+    if (left.kind !== right.kind) return -1
+    if (left.part !== right.part) return -1
+    if (left.isFinalSeason !== right.isFinalSeason) {
+        const matchesLateSeason = (left.isFinalSeason && right.hasExplicitSeason && right.season >= 4)
+            || (right.isFinalSeason && left.hasExplicitSeason && left.season >= 4)
+        if (!matchesLateSeason) return -1
+    } else if (left.season !== right.season) {
+        return -1
+    }
+
+    const candidateTokens = left.tokens.filter(token => /^\d+$/.test(token) || token.length > 1 || token === "z" || token === "x")
+    const expectedTokens = right.tokens.filter(token => /^\d+$/.test(token) || token.length > 1 || token === "z" || token === "x")
     if (candidateTokens.length === 0 || expectedTokens.length === 0) return -1
 
     const candidateSet = new Set(candidateTokens)
@@ -1690,21 +1810,19 @@ function getStreamIdentityScore(candidate: string, expected: string): number {
     const candidateNumbers = candidateTokens.filter(token => /^\d+$/.test(token))
     const expectedNumbers = expectedTokens.filter(token => /^\d+$/.test(token))
     if (expectedNumbers.length > 0 && expectedNumbers.some(number => !candidateSet.has(number))) return -1
-    if (candidateNumbers.length > 0 && expectedNumbers.length > 0
-        && candidateNumbers.some(number => !expectedSet.has(number))) return -1
-
-    const mediaKindTokens = ["movie", "film"]
-    const candidateIsMovie = mediaKindTokens.some(token => candidateSet.has(token))
-    const expectedIsMovie = mediaKindTokens.some(token => expectedSet.has(token))
-    if (candidateIsMovie !== expectedIsMovie) return -1
+    if (candidateNumbers.length > 0 && candidateNumbers.some(number => !expectedSet.has(number))) return -1
 
     const common = expectedTokens.filter(token => candidateSet.has(token)).length
     const expectedCoverage = common / expectedTokens.length
     const candidateCoverage = common / candidateTokens.length
-    if (expectedCoverage < 0.65 || candidateCoverage < 0.5) return -1
+    if (expectedCoverage < 0.72 || candidateCoverage < 0.72) return -1
 
     const exact = candidateTokens.join(" ") === expectedTokens.join(" ")
-    return (exact ? 1_000 : 0) + (common * 20) - ((candidateTokens.length - common) * 3)
+    return (exact ? 1_000 : 0) + (common * 20) - ((candidateTokens.length - common) * 5)
+}
+
+function getBestTitleMatchScore(candidate: string, expectedTitles: string[]): number {
+    return expectedTitles.reduce((best, title) => Math.max(best, getStreamIdentityScore(candidate, title)), -1)
 }
 
 export function findBestAnipubMatch(
@@ -1791,20 +1909,20 @@ async function getAnimeAv1SpanishStream(
     const playerUrls = getAnimeAv1PlayerUrls(html)
     if (playerUrls.length === 0) throw new AnimeflexApiError("La fuente en español no contiene un reproductor")
 
+    const directSources = await resolveEmbedsToDirectSources(
+        playerUrls.map(playerUrl => ({
+            url: playerUrl.href,
+            server: "AnimeAV1.eu",
+            referer: `${ANIMEAV1_BASE_URL}/`,
+            label: "Sub español verificado",
+        })),
+        signal,
+    )
+    if (directSources.length === 0) throw new AnimeflexApiError("AnimeAV1.eu no devolvió video directo")
+
     return {
         number: episodeNumber,
-        videoSources: playerUrls.map((playerUrl, index) => ({
-            server: index === 0 ? "Sub español · Principal" : `Sub español · Respaldo ${index}`,
-            url: playerUrl.href,
-            quality: "auto",
-            type: "unknown",
-            label: playerUrl.hostname === "www.mp4upload.com"
-                ? "Sub español verificado"
-                : playerUrl.hostname === "byselapuix.com"
-                    ? "Sub español incrustado"
-                : "Sub español · Compatibilidad",
-            headers: { Referer: `${ANIMEAV1_BASE_URL}/` },
-        })),
+        videoSources: directSources,
     }
 }
 
@@ -1834,23 +1952,27 @@ async function getAnimeFlvSpanishStream(
         const pageTitle = decodeHtmlEntities(html.match(/<title>([^<]+)<\/title>/i)?.[1] ?? "")
             .replace(/\s+Episodio\s+\d+[\s\S]*$/i, "")
             .trim()
-        if (!pageTitle || Math.max(...expectedTitles.map(title => getStreamIdentityScore(pageTitle, title))) < 0) {
+        if (!pageTitle || getBestTitleMatchScore(pageTitle, expectedTitles) < 0) {
             continue
         }
 
         const playerUrls = getSpanishEmbedUrls(html)
         if (playerUrls.length === 0) continue
 
+        const directSources = await resolveEmbedsToDirectSources(
+            playerUrls.map(playerUrl => ({
+                url: playerUrl.href,
+                server: "AnimeFLV",
+                referer: episodeUrl,
+                label: "Sub español verificado",
+            })),
+            signal,
+        )
+        if (directSources.length === 0) continue
+
         return {
             number: episodeNumber,
-            videoSources: playerUrls.map((playerUrl, index) => ({
-                server: index === 0 ? "Sub español · Principal" : `Sub español · Respaldo ${index}`,
-                url: playerUrl.href,
-                quality: "auto",
-                type: "unknown",
-                label: "Sub español verificado",
-                headers: { Referer: episodeUrl },
-            })),
+            videoSources: directSources,
         }
     }
 
@@ -1911,6 +2033,17 @@ async function getJkAnimeSpanishStream(
         },
     }, signal)
 
+    const rawPageTitle = decodeHtmlEntities(html.match(/<title>([^<]+)<\/title>/i)?.[1] ?? "")
+    const cleanSeriesTitle = rawPageTitle
+        .replace(/^Ver\s+/i, "")
+        .replace(/\s+(?:Episodio|Cap[ií]tulo)?\s*\d+\s+(?:Sub\s+Español|Audio\s+Latino|Latino)[\s\S]*$/i, "")
+        .replace(/\s*[—–-]\s*JkAnime[\s\S]*$/i, "")
+        .trim()
+    if (!cleanSeriesTitle || getBestTitleMatchScore(cleanSeriesTitle, expectedTitles) < 0) {
+        jkAnimeSeriesUrlCache.delete(cacheKey)
+        throw new AnimeflexApiError("JKAnime devolvió un anime o temporada distinta")
+    }
+
     let playerUrls: URL[] = []
     if (dubbed) {
         const latinoServerIds = extractJkAnimeLatinoServerIds(html)
@@ -1918,8 +2051,7 @@ async function getJkAnimeSpanishStream(
             playerUrls = getJkAnimePlayerUrlsForIds(html, latinoServerIds)
         }
         if (playerUrls.length === 0) {
-            const titleMatch = html.match(/<title>([^<]+)<\/title>/i)?.[1] ?? ""
-            const isLatino = /latino|doblaje/i.test(titleMatch) || /latino|doblaje/i.test(seriesUrl)
+            const isLatino = /latino|doblaje/i.test(rawPageTitle) || /latino|doblaje/i.test(seriesUrl)
             if (isLatino) {
                 playerUrls = getJkAnimePlayerUrls(html)
             }
@@ -1928,8 +2060,7 @@ async function getJkAnimeSpanishStream(
             throw new AnimeflexApiError("JKAnime no confirmó el episodio en español latino")
         }
     } else {
-        const titleMatch = html.match(/<title>([^<]+)<\/title>/i)?.[1] ?? ""
-        const declaresSpanishEpisode = new RegExp(`\\b${episodeNumber}\\s+Sub\\s+Español\\b`, "i").test(titleMatch)
+        const declaresSpanishEpisode = new RegExp(`\\b${episodeNumber}\\s+Sub\\s+Español\\b`, "i").test(rawPageTitle)
         if (!declaresSpanishEpisode) throw new AnimeflexApiError("JKAnime no confirmó el episodio en español")
         playerUrls = getJkAnimePlayerUrls(html)
     }
@@ -1966,69 +2097,100 @@ async function getJkAnimeSpanishStream(
     }
 }
 
-async function getTioAnimeLatinoStream(
+async function getTioAnimeStream(
     episodeNumber: number,
     expectedTitles: string[],
     signal?: AbortSignal,
+    dubbed?: boolean,
 ): Promise<Onlinestream_EpisodeSource> {
-    const searchTitles = buildLatinoSearchQueries(expectedTitles)
-    for (const title of searchTitles) {
-        let html = ""
-        try {
-            html = await getExternalText(
-                `${TIOANIME_BASE_URL}/directorio?q=${encodeURIComponent(title)}`,
-                { headers: { Accept: "text/html,application/xhtml+xml" } },
-                signal,
+    const cacheKey = `${dubbed ? "lat" : "sub"}:${(expectedTitles[0] ?? "").toLowerCase()}`
+    let matchedSlug = tioAnimeSeriesCache.get(cacheKey)
+    if (!matchedSlug) {
+        const searchTitles = dubbed ? buildLatinoSearchQueries(expectedTitles) : expectedTitles.slice(0, 4)
+        for (const title of searchTitles) {
+            let html = ""
+            try {
+                html = await getExternalText(
+                    `${TIOANIME_BASE_URL}/directorio?q=${encodeURIComponent(title)}`,
+                    { headers: { Accept: "text/html,application/xhtml+xml" } },
+                    signal,
+                )
+            } catch {
+                continue
+            }
+            const candidates = Array.from(
+                html.matchAll(/<article class="anime">[\s\S]*?<a href="([^"]+)">[\s\S]*?<h3 class="title">([^<]+)<\/h3>/gi),
+                match => ({
+                    slug: match[1].replace(/^\/anime\//, "").replace(/\/$/, ""),
+                    title: decodeHtmlEntities(match[2].trim()),
+                }),
             )
-        } catch {
-            continue
-        }
-        const candidates = Array.from(
-            html.matchAll(/<article class="anime">[\s\S]*?<a href="([^"]+)">[\s\S]*?<h3 class="title">([^<]+)<\/h3>/gi),
-            match => ({
-                slug: match[1].replace(/^\/anime\//, "").replace(/\/$/, ""),
-                title: match[2].trim(),
-            }),
-        )
-        const latinoMatch = candidates.find(c =>
-            (/latino|doblaje/i.test(c.title) || /latino|doblaje/i.test(c.slug)) &&
-            expectedTitles.some(exp => getStreamIdentityScore(c.title.replace(/latino|doblaje/gi, "").trim(), exp) >= 0),
-        )
-        if (!latinoMatch) continue
-
-        const epUrl = `${TIOANIME_BASE_URL}/ver/${latinoMatch.slug}-${episodeNumber}`
-        let epHtml = ""
-        try {
-            epHtml = await getExternalText(
-                epUrl,
-                {
-                    headers: {
-                        Accept: "text/html,application/xhtml+xml",
-                        Referer: `${TIOANIME_BASE_URL}/anime/${latinoMatch.slug}`,
-                    },
-                },
-                signal,
-            )
-        } catch {
-            continue
-        }
-        const videos = parseTioAnimeVideos(epHtml)
-        const directVideos = videos.filter(v => v.url.endsWith(".m3u8") || v.url.includes(".m3u8?") || v.url.endsWith(".mp4") || v.url.includes(".mp4?"))
-        if (directVideos.length === 0) continue
-
-        return {
-            number: episodeNumber,
-            videoSources: directVideos.map((v) => ({
-                server: `TioAnime · ${v.server} (Latino)`,
-                url: v.url,
-                quality: "auto",
-                type: (v.url.endsWith(".m3u8") || v.url.includes(".m3u8?")) ? "m3u8" : "mp4",
-                label: "Español Latino (Doblaje)",
-                headers: { Referer: `${TIOANIME_BASE_URL}/` },
-            })),
+            let best: { slug: string; score: number } | undefined
+            for (const c of candidates) {
+                const isLatino = /latino|doblaje/i.test(c.title) || /latino|doblaje/i.test(c.slug)
+                const isCastellano = /castellano|catal[aá]n/i.test(c.title) || /castellano|catal[aá]n/i.test(c.slug)
+                if (dubbed && !isLatino) continue
+                if (!dubbed && (isLatino || isCastellano)) continue
+                const cleanedTitle = c.title.replace(/\b(?:latino|castellano|catal[aá]n|doblaje|audio latino)\b/gi, "").trim()
+                const score = getBestTitleMatchScore(cleanedTitle, expectedTitles)
+                if (score >= 0 && (!best || score > best.score)) {
+                    best = { slug: c.slug, score }
+                }
+            }
+            if (best) {
+                matchedSlug = best.slug
+                tioAnimeSeriesCache.set(cacheKey, matchedSlug)
+                break
+            }
         }
     }
-    throw new AnimeflexApiError("TioAnime no encontró este episodio en español latino")
+    if (!matchedSlug) {
+        throw new AnimeflexApiError(dubbed ? "TioAnime no encontró este episodio en español latino" : "TioAnime no encontró este anime")
+    }
+
+    const epUrl = `${TIOANIME_BASE_URL}/ver/${matchedSlug}-${episodeNumber}`
+    const epHtml = await getExternalText(
+        epUrl,
+        {
+            headers: {
+                Accept: "text/html,application/xhtml+xml",
+                Referer: `${TIOANIME_BASE_URL}/anime/${matchedSlug}`,
+            },
+        },
+        signal,
+    )
+    const videos = parseTioAnimeVideos(epHtml)
+    const directVideos: Onlinestream_VideoSource[] = videos
+        .filter(v => v.url.endsWith(".m3u8") || v.url.includes(".m3u8?") || v.url.endsWith(".mp4") || v.url.includes(".mp4?"))
+        .map(v => ({
+            server: `TioAnime · ${v.server}${dubbed ? " (Latino)" : ""}`,
+            url: v.url,
+            quality: "auto",
+            type: (v.url.endsWith(".m3u8") || v.url.includes(".m3u8?")) ? "m3u8" : "mp4",
+            label: dubbed ? "Español Latino (Doblaje)" : "Sub español verificado",
+            headers: { Referer: `${TIOANIME_BASE_URL}/` },
+        }))
+
+    const extracted = await resolveEmbedsToDirectSources(
+        videos
+            .filter(v => !v.url.endsWith(".m3u8") && !v.url.endsWith(".mp4"))
+            .map(v => ({
+                url: v.url,
+                server: `TioAnime · ${v.server}`,
+                referer: epUrl,
+                label: dubbed ? "Español Latino (Doblaje)" : "Sub español verificado",
+            })),
+        signal,
+    )
+
+    const allDirect = [...directVideos, ...extracted]
+    if (allDirect.length === 0) {
+        throw new AnimeflexApiError("TioAnime no devolvió enlaces de video directos")
+    }
+    return {
+        number: episodeNumber,
+        videoSources: allDirect,
+    }
 }
 
 function hexToAscii(hexStr: string): string {
@@ -2345,6 +2507,419 @@ export async function extractMp4UploadDirectUrl(
     }
 }
 
+const EXTRACT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+export function voeDecode(encoded: string): { source?: string; direct_access_url?: string } | null {
+    try {
+        const rot = encoded.replace(/[a-zA-Z]/g, (c) => {
+            const base = c <= "Z" ? 65 : 97
+            return String.fromCharCode(((c.charCodeAt(0) - base + 13) % 26) + base)
+        })
+        let cleaned = rot
+        for (const pat of ["@$", "^^", "~@", "%?", "*~", "!!", "#&"]) {
+            cleaned = cleaned.split(pat).join("")
+        }
+        const step = Buffer.from(cleaned, "base64").toString("latin1")
+        const shifted = Array.from(step, c => String.fromCharCode(c.charCodeAt(0) - 3)).join("")
+        const reversed = shifted.split("").reverse().join("")
+        return JSON.parse(Buffer.from(reversed, "base64").toString("utf8")) as { source?: string; direct_access_url?: string }
+    } catch {
+        return null
+    }
+}
+
+export async function extractVoeDirectStream(
+    embedUrl: string,
+    signal?: AbortSignal,
+): Promise<{ url: string; isM3U8: boolean; referer: string } | null> {
+    try {
+        let currentUrl = embedUrl
+        let html = await getExternalText(
+            currentUrl,
+            { headers: { Accept: "text/html,application/xhtml+xml,*/*", "User-Agent": EXTRACT_USER_AGENT } },
+            signal,
+        )
+        const redirectMatch = html.match(/window\.location\.href\s*=\s*['"]([^'"]+)['"]/i)
+        if (redirectMatch && /^https?:\/\//i.test(redirectMatch[1])) {
+            currentUrl = redirectMatch[1]
+            html = await getExternalText(
+                currentUrl,
+                { headers: { Accept: "text/html,application/xhtml+xml,*/*", Referer: embedUrl, "User-Agent": EXTRACT_USER_AGENT } },
+                signal,
+            )
+        }
+        const origin = new URL(currentUrl).origin + "/"
+        const jsonMatch = html.match(/<script[^>]*type=["']application\/json["'][^>]*>\s*(\[?\s*"[^<]+)<\/script>/i)
+        if (jsonMatch) {
+            let payload = jsonMatch[1].trim()
+            try {
+                const parsed = JSON.parse(payload) as string | string[]
+                payload = Array.isArray(parsed) ? String(parsed[0] ?? "") : String(parsed)
+            } catch {
+                payload = payload.replace(/^\[?"|"\]?$/g, "")
+            }
+            const decoded = payload ? voeDecode(payload) : null
+            const src = decoded?.source || decoded?.direct_access_url
+            if (src && /^https?:\/\//i.test(src)) {
+                return { url: src, isM3U8: /\.m3u8/i.test(src), referer: origin }
+            }
+        }
+        const hlsMatch = html.match(/['"]hls['"]\s*:\s*['"]([^'"]+)['"]/i)
+        if (hlsMatch) {
+            let candidate = hlsMatch[1]
+            if (!/^https?:\/\//i.test(candidate)) {
+                try {
+                    candidate = Buffer.from(candidate, "base64").toString("utf8")
+                } catch {
+                    candidate = ""
+                }
+            }
+            if (/^https?:\/\//i.test(candidate)) {
+                return { url: candidate, isM3U8: true, referer: origin }
+            }
+        }
+        return null
+    } catch {
+        return null
+    }
+}
+
+export async function extractZillaDirectHls(
+    embedUrl: string,
+    signal?: AbortSignal,
+): Promise<{ url: string; referer: string } | null> {
+    let targetUrl = embedUrl
+    try {
+        const parsed = new URL(targetUrl)
+        const inner = parsed.searchParams.get("url")
+        if (inner && inner.includes("zilla-networks")) {
+            targetUrl = inner
+        }
+    } catch {
+        return null
+    }
+
+    const match = targetUrl.match(/^(https?:\/\/[^/]*zilla-networks\.com)\/(?:play|embed)\/([A-Za-z0-9]+)/i)
+    if (!match) return null
+
+    const playlistUrl = `${match[1]}/m3u8/${match[2]}`
+    const referer = `${match[1]}/`
+    try {
+        const playlist = await getExternalText(
+            playlistUrl,
+            { headers: { Accept: "*/*", Referer: referer, "User-Agent": EXTRACT_USER_AGENT } },
+            signal,
+        )
+        return playlist.includes("#EXTM3U") ? { url: playlistUrl, referer } : null
+    } catch {
+        return null
+    }
+}
+
+async function resolveEmbedsToDirectSources(
+    embeds: Array<{ url: string; server: string; referer?: string; label?: string }>,
+    signal?: AbortSignal,
+): Promise<Onlinestream_VideoSource[]> {
+    const seen = new Set<string>()
+    const tasks = embeds.slice(0, 8).map(async (embed): Promise<Onlinestream_VideoSource[]> => {
+        const controller = new AbortController()
+        const abortFromCaller = () => controller.abort(signal?.reason)
+        if (signal?.aborted) controller.abort(signal.reason)
+        else signal?.addEventListener("abort", abortFromCaller, { once: true })
+        const timer = setTimeout(() => controller.abort(), 5_500)
+
+        try {
+            const rawUrl = embed.url.trim()
+            if (/\.m3u8(?:$|[?#])/i.test(rawUrl) || /\.mp4(?:$|[?#])/i.test(rawUrl)) {
+                const isHls = /\.m3u8(?:$|[?#])/i.test(rawUrl)
+                return [{
+                    server: `${embed.server} · Directo`,
+                    url: rawUrl,
+                    quality: "auto",
+                    type: isHls ? "m3u8" : "mp4",
+                    label: embed.label,
+                    headers: embed.referer ? { Referer: embed.referer, "User-Agent": EXTRACT_USER_AGENT } : undefined,
+                }]
+            }
+
+            const host = new URL(rawUrl).hostname.toLowerCase()
+            if (rawUrl.toLowerCase().includes("zilla-networks")) {
+                const zilla = await extractZillaDirectHls(rawUrl, controller.signal)
+                if (!zilla) return []
+                return [{
+                    server: `${embed.server} · Zilla HLS`,
+                    url: zilla.url,
+                    quality: "auto",
+                    type: "m3u8",
+                    label: embed.label,
+                    headers: { Referer: zilla.referer, "User-Agent": EXTRACT_USER_AGENT },
+                }]
+            }
+
+            if (/voe\.|voeunblock|launchreliantcleaverriver|v-o-e/i.test(host)) {
+                const voe = await extractVoeDirectStream(rawUrl, controller.signal)
+                if (!voe) return []
+                return [{
+                    server: `${embed.server} · VOE Directo`,
+                    url: voe.url,
+                    quality: "auto",
+                    type: voe.isM3U8 ? "m3u8" : "mp4",
+                    label: embed.label,
+                    headers: { Referer: voe.referer, "User-Agent": EXTRACT_USER_AGENT },
+                }]
+            }
+
+            if (host.includes("mp4upload.com")) {
+                const mp4 = await extractMp4UploadDirectUrl(rawUrl, controller.signal)
+                if (!mp4) return []
+                return [{
+                    server: `${embed.server} · Mp4Upload Directo`,
+                    url: mp4,
+                    quality: "1080p",
+                    type: "mp4",
+                    label: embed.label,
+                    headers: { Referer: "https://www.mp4upload.com/", "User-Agent": EXTRACT_USER_AGENT },
+                }]
+            }
+
+            if (host.includes("ok.ru") || host.includes("odnoklassniki")) {
+                const okStreams = await extractOkRuDirectStreams(rawUrl, controller.signal)
+                return okStreams.slice(0, 2).map(stream => ({
+                    server: `${embed.server} · OK.ru ${stream.quality}`,
+                    url: stream.url,
+                    quality: stream.quality,
+                    type: "mp4",
+                    label: embed.label,
+                    headers: { Referer: "https://ok.ru/", "User-Agent": EXTRACT_USER_AGENT },
+                }))
+            }
+
+            if (host.includes("luluvid") || host.includes("lulustream")) {
+                const hls = await extractLuluvidDirectHls(rawUrl, controller.signal)
+                if (!hls) return []
+                return [{
+                    server: `${embed.server} · Luluvid HLS`,
+                    url: hls,
+                    quality: "auto",
+                    type: "m3u8",
+                    label: embed.label,
+                    headers: { Referer: rawUrl, "User-Agent": EXTRACT_USER_AGENT },
+                }]
+            }
+
+            return []
+        } catch {
+            return []
+        } finally {
+            clearTimeout(timer)
+            signal?.removeEventListener("abort", abortFromCaller)
+        }
+    })
+
+    const settled = await Promise.allSettled(tasks)
+    const results: Onlinestream_VideoSource[] = []
+    for (const entry of settled) {
+        if (entry.status !== "fulfilled") continue
+        for (const source of entry.value) {
+            if (!source.url || seen.has(source.url)) continue
+            seen.add(source.url)
+            results.push(source)
+        }
+    }
+    return results
+}
+
+function escapeRegExp(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+function extractAnimeAv1ComSearchCandidates(html: string): Array<{ slug: string; title: string }> {
+    const candidates: Array<{ slug: string; title: string }> = []
+    const seen = new Set<string>()
+    for (const articleMatch of html.matchAll(/<article\b[\s\S]*?<\/article>/gi)) {
+        const block = articleMatch[0]
+        const hrefMatch = block.match(/href=["'](?:https?:\/\/animeav1\.com)?\/media\/([^"'/?#]+)["']/i)
+        if (!hrefMatch) continue
+        const slug = hrefMatch[1].trim()
+        if (!slug || seen.has(slug)) continue
+
+        const headingMatch = block.match(/<h3[^>]*>([^<]+)<\/h3>/i)
+            ?? block.match(/<h2[^>]*>([^<]+)<\/h2>/i)
+            ?? block.match(/alt=["']Portada de ([^"']+)["']/i)
+        const title = decodeHtmlEntities(headingMatch?.[1] ?? slug.replace(/-/g, " ")).trim()
+        if (!title) continue
+        seen.add(slug)
+        candidates.push({ slug, title })
+    }
+    return candidates
+}
+
+function parseAnimeAv1ComMediaInfo(
+    html: string,
+    slug: string,
+): { titles: string[]; episodes: Set<number> } {
+    const titles: string[] = []
+    const h1 = html.match(/<h1[^>]*>([^<]+)<\/h1>/i)?.[1]
+    if (h1) titles.push(decodeHtmlEntities(h1).trim())
+
+    const akaBlock = html.match(/aka:\{([^}]*)\}/)?.[1]
+    if (akaBlock) {
+        for (const valMatch of akaBlock.matchAll(/:\s*"([^"]+)"/g)) {
+            const candidate = decodeHtmlEntities(valMatch[1]).trim()
+            if (candidate) titles.push(candidate)
+        }
+    }
+
+    const episodes = new Set<number>()
+    const epRegex = new RegExp(`href=["']\\/media\\/${escapeRegExp(slug)}\\/(\\d+)["']`, "gi")
+    for (const epMatch of html.matchAll(epRegex)) {
+        const num = Number.parseInt(epMatch[1], 10)
+        if (Number.isFinite(num) && num > 0) episodes.add(num)
+    }
+
+    return {
+        titles: [...new Set(titles)],
+        episodes,
+    }
+}
+
+function parseAnimeAv1ComEpisodeEmbeds(
+    html: string,
+    dubbed: boolean,
+): Array<{ server: string; url: string }> {
+    const key = dubbed ? "DUB" : "SUB"
+    const embedsIdx = html.indexOf("embeds:")
+    const section = embedsIdx >= 0 ? html.slice(embedsIdx, embedsIdx + 6_000) : html
+    const keyMatch = section.match(new RegExp(`${key}\\s*:\\s*\\[`))
+    if (!keyMatch || keyMatch.index === undefined) return []
+
+    const start = keyMatch.index + keyMatch[0].length
+    let depth = 1
+    let end = start
+    while (end < section.length && depth > 0) {
+        const ch = section[end]
+        if (ch === "[") depth += 1
+        else if (ch === "]") depth -= 1
+        end += 1
+    }
+    const arrayBody = section.slice(start, Math.max(start, end - 1))
+    const embeds: Array<{ server: string; url: string }> = []
+    for (const itemMatch of arrayBody.matchAll(/\{([^{}]+)\}/g)) {
+        const item = itemMatch[1]
+        const urlMatch = item.match(/url\s*:\s*["'](https?:[^"']+)["']/i)
+        if (!urlMatch) continue
+        const serverMatch = item.match(/server\s*:\s*["']([^"']+)["']/i)
+        embeds.push({
+            server: serverMatch?.[1]?.trim() || "Servidor",
+            url: urlMatch[1].replace(/\\\//g, "/"),
+        })
+    }
+    return embeds
+}
+
+async function getAnimeAv1ComStream(
+    anilistId: string | number,
+    episodeNumber: number,
+    expectedTitles: string[],
+    signal?: AbortSignal,
+    dubbed?: boolean,
+): Promise<Onlinestream_EpisodeSource> {
+    const cacheKey = `${anilistId}:${(expectedTitles[0] ?? "").toLowerCase()}`
+    let series = animeAv1ComSeriesCache.get(cacheKey)
+    if (!series) {
+        let lookup = animeAv1ComLookupInFlight.get(cacheKey)
+        if (!lookup) {
+            lookup = (async () => {
+                for (const query of expectedTitles.slice(0, 4)) {
+                    let searchHtml = ""
+                    try {
+                        searchHtml = await getExternalText(
+                            `${ANIMEAV1_COM_BASE_URL}/catalogo?search=${encodeURIComponent(query)}`,
+                            { headers: { Accept: "text/html,application/xhtml+xml", "User-Agent": EXTRACT_USER_AGENT } },
+                            signal,
+                        )
+                    } catch {
+                        continue
+                    }
+
+                    const ranked = extractAnimeAv1ComSearchCandidates(searchHtml)
+                        .map(candidate => ({
+                            ...candidate,
+                            score: getBestTitleMatchScore(candidate.title, expectedTitles),
+                        }))
+                        .filter(candidate => candidate.score >= 0)
+                        .sort((a, b) => b.score - a.score)
+
+                    for (const candidate of ranked.slice(0, 3)) {
+                        let mediaHtml = ""
+                        try {
+                            mediaHtml = await getExternalText(
+                                `${ANIMEAV1_COM_BASE_URL}/media/${candidate.slug}`,
+                                { headers: { Accept: "text/html,application/xhtml+xml", Referer: `${ANIMEAV1_COM_BASE_URL}/`, "User-Agent": EXTRACT_USER_AGENT } },
+                                signal,
+                            )
+                        } catch {
+                            continue
+                        }
+                        const info = parseAnimeAv1ComMediaInfo(mediaHtml, candidate.slug)
+                        const candidatesToVerify = info.titles.length > 0 ? info.titles : [candidate.title]
+                        const verified = candidatesToVerify.some(t => getBestTitleMatchScore(t, expectedTitles) >= 0)
+                        if (!verified) continue
+                        return { slug: candidate.slug, episodes: info.episodes }
+                    }
+                }
+                throw new AnimeflexApiError("AnimeAV1.com no encontró este anime")
+            })()
+            animeAv1ComLookupInFlight.set(cacheKey, lookup)
+        }
+        try {
+            series = await lookup
+            animeAv1ComSeriesCache.set(cacheKey, series)
+        } finally {
+            animeAv1ComLookupInFlight.delete(cacheKey)
+        }
+    }
+
+    if (series.episodes.size > 0 && !series.episodes.has(episodeNumber)) {
+        throw new AnimeflexApiError("AnimeAV1.com no tiene este número de episodio")
+    }
+
+    const epUrl = `${ANIMEAV1_COM_BASE_URL}/media/${series.slug}/${episodeNumber}`
+    const epHtml = await getExternalText(
+        epUrl,
+        {
+            headers: {
+                Accept: "text/html,application/xhtml+xml",
+                Referer: `${ANIMEAV1_COM_BASE_URL}/media/${series.slug}`,
+                "User-Agent": EXTRACT_USER_AGENT,
+            },
+        },
+        signal,
+    )
+    const embeds = parseAnimeAv1ComEpisodeEmbeds(epHtml, Boolean(dubbed))
+    if (embeds.length === 0) {
+        throw new AnimeflexApiError(dubbed ? "AnimeAV1.com no tiene este episodio en español latino" : "AnimeAV1.com no tiene embeds para este episodio")
+    }
+
+    const directSources = await resolveEmbedsToDirectSources(
+        embeds.map(embed => ({
+            url: embed.url,
+            server: dubbed ? `AnimeAV1 · ${embed.server} (Latino)` : `AnimeAV1 · ${embed.server}`,
+            referer: epUrl,
+            label: dubbed ? "Español Latino (Doblaje)" : "Sub español verificado",
+        })),
+        signal,
+    )
+    if (directSources.length === 0) {
+        throw new AnimeflexApiError("AnimeAV1.com no devolvió video directo sin anuncios")
+    }
+
+    return {
+        number: episodeNumber,
+        videoSources: directSources,
+    }
+}
+
 function getLatanimeServerName(url: string): string {
     const lower = url.toLowerCase()
     if (lower.includes("ok.ru") || lower.includes("odnoklassniki")) return "OK.ru"
@@ -2541,23 +3116,39 @@ export async function getLatanimeLatinoStream(
         }
     }
 
-    // 4. Only add sources that are strictly direct streams (HLS/MP4), completely avoiding third-party ad iframes
-    for (const playerUrl of rawPlayerUrls) {
-        const isHls = playerUrl.endsWith(".m3u8") || playerUrl.includes(".m3u8?")
-        const isMp4 = playerUrl.endsWith(".mp4") || playerUrl.includes(".mp4?")
-        if (isHls || isMp4) {
-            const serverName = getLatanimeServerName(playerUrl)
-            sources.push({
-                server: `Latanime · ${serverName} (Latino)`,
-                url: playerUrl,
-                quality: "auto",
-                type: isHls ? "m3u8" : "mp4",
+    // 4. Extraer VOE / Zilla / streams directos y evitar iframes con anuncios
+    const handledSet = new Set(
+        [luluUrl, okRuUrl, mp4UploadUrl].filter((u): u is string => Boolean(u)),
+    )
+    const remainingEmbeds = rawPlayerUrls
+        .filter(u => !handledSet.has(u))
+        .filter(u => {
+            const lower = u.toLowerCase()
+            return (
+                lower.endsWith(".m3u8")
+                || lower.includes(".m3u8?")
+                || lower.endsWith(".mp4")
+                || lower.includes(".mp4?")
+                || lower.includes("zilla-networks")
+                || /voe\.|voeunblock|launchreliantcleaverriver|v-o-e/i.test(lower)
+            )
+        })
+    if (remainingEmbeds.length > 0) {
+        const extraDirect = await resolveEmbedsToDirectSources(
+            remainingEmbeds.map(u => ({
+                url: u,
+                server: `Latanime · ${getLatanimeServerName(u)} (Latino)`,
+                referer: `${LATANIME_BASE_URL}/`,
                 label: "Español Latino (Doblaje)",
-                headers: {
-                    Referer: `${LATANIME_BASE_URL}/`,
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                },
-            })
+            })),
+            signal,
+        )
+        const existingUrls = new Set(sources.map(s => s.url))
+        for (const extra of extraDirect) {
+            if (!existingUrls.has(extra.url)) {
+                sources.push(extra)
+                existingUrls.add(extra.url)
+            }
         }
     }
 
@@ -2628,31 +3219,7 @@ export function isAnimeflexStreamIdentityMatch(
     expectedTitles: string[],
 ): boolean {
     if (!data.slug?.trim()) return true
-
-    const candidateTokens = normalizeStreamIdentity(data.slug)
-    if (candidateTokens.length === 0) return false
-    const candidateSet = new Set(candidateTokens)
-    const candidateNumbers = new Set(candidateTokens.filter(token => /^\d+$/.test(token)))
-
-    return expectedTitles.some(title => {
-        const expectedTokens = normalizeStreamIdentity(title)
-        if (expectedTokens.length === 0) return false
-
-        const expectedNumbers = new Set(expectedTokens.filter(token => /^\d+$/.test(token)))
-        if (expectedNumbers.size > 0 && candidateNumbers.size > 0) {
-            const sharesRequestedNumber = [...expectedNumbers].some(number => candidateNumbers.has(number))
-            if (!sharesRequestedNumber) return false
-        }
-
-        const common = expectedTokens.filter(token => candidateSet.has(token)).length
-        if (expectedTokens.length === 1) {
-            return candidateTokens.length === 1 && common === 1
-        }
-
-        const expectedCoverage = common / expectedTokens.length
-        const candidateCoverage = common / candidateTokens.length
-        return expectedCoverage >= 0.65 && candidateCoverage >= 0.5
-    })
+    return getBestTitleMatchScore(data.slug, expectedTitles) >= 0
 }
 
 export function mergeAnimeflexEpisodeSources(
@@ -2814,6 +3381,9 @@ export async function getAnimeflexStream({
     if (dubbed) {
         const latinoAttempts: Array<Promise<Onlinestream_EpisodeSource>> = expectedTitles.length > 0
             ? [
+                tracked("AnimeAV1", withProviderTimeout(8_500, providerSignal => (
+                    getAnimeAv1ComStream(anilistId, episodeNumber, expectedTitles, providerSignal, true)
+                ))),
                 tracked("Latanime", withProviderTimeout(6_000, providerSignal => (
                     getLatanimeLatinoStream(episodeNumber, expectedTitles, providerSignal)
                 ))),
@@ -2821,7 +3391,7 @@ export async function getAnimeflexStream({
                     getJkAnimeSpanishStream(anilistId, episodeNumber, expectedTitles, providerSignal, true)
                 ))),
                 tracked("TioAnime", withProviderTimeout(5_500, providerSignal => (
-                    getTioAnimeLatinoStream(episodeNumber, expectedTitles, providerSignal)
+                    getTioAnimeStream(episodeNumber, expectedTitles, providerSignal, true)
                 ))),
                 tracked("AnimeFenix", withProviderTimeout(5_000, providerSignal => (
                     getAnimeFenixLatinoStream(episodeNumber, expectedTitles, providerSignal)
@@ -2835,11 +3405,12 @@ export async function getAnimeflexStream({
             return stream
         }))
         const allSettled = Promise.allSettled(trackedAttempts)
+        let dubBackupTimer: ReturnType<typeof setTimeout> | undefined
 
         try {
             await Promise.any(trackedAttempts)
             const backupWindow = new Promise<void>(resolve => {
-                setTimeout(resolve, 1_500)
+                dubBackupTimer = setTimeout(resolve, 2_000)
             })
             await Promise.race([allSettled.then(() => undefined), backupWindow])
 
@@ -2850,84 +3421,38 @@ export async function getAnimeflexStream({
                     .map(result => result.stream),
             )
             if ((merged.videoSources?.length ?? 0) > 0) {
-                raceController.abort()
-                signal?.removeEventListener("abort", abortFromCaller)
                 return merged
             }
         } catch {
             // latino attempts failed or empty
+        } finally {
+            if (dubBackupTimer !== undefined) clearTimeout(dubBackupTimer)
+            raceController.abort()
+            signal?.removeEventListener("abort", abortFromCaller)
         }
 
-        raceController.abort()
-        signal?.removeEventListener("abort", abortFromCaller)
         throw new AnimeflexApiError("No tiene disponible episodios en español latino")
     }
 
-    const episodeId = `${anilistId}-episode-${episodeNumber}`
-    const params = new URLSearchParams({
-        episodeId,
-        episodeNum: String(episodeNumber),
-        animeId: String(anilistId),
-    })
-    if (animeTitle) params.set("animeTitle", animeTitle)
-
-    const legacyAttempts: Array<Promise<Onlinestream_EpisodeSource>> = []
-
-    if (!UPSTREAM_DISABLED && animeTitle?.trim()) {
-        const fallbackParams = new URLSearchParams({
-            title: animeTitle.trim(),
-            episode: String(episodeNumber),
-            animeId: String(anilistId),
-        })
-        legacyAttempts.push((async () => {
-            const trustedData = await getJson<AnimeflexStreamingData>(
-                `/anime/animeflv-watch?${fallbackParams.toString()}`,
-                raceSignal,
-                8_000,
-            )
-            if (!isAnimeflexStreamIdentityMatch(trustedData, expectedTitles)) {
-                throw new AnimeflexApiError("The provider matched a different anime")
-            }
-            const trustedStream = normalizeAnimeflexStream(episodeNumber, trustedData)
-            if ((trustedStream.videoSources?.length ?? 0) > 0) return trustedStream
-            throw new AnimeflexApiError("No playable sources were found")
-        })())
-    }
-
-    if (!UPSTREAM_DISABLED) legacyAttempts.push((async () => {
-        const data = await getJson<AnimeflexStreamingData>(`/anime/watch?${params.toString()}`, raceSignal, 10_000)
-        if (!isAnimeflexStreamIdentityMatch(data, expectedTitles)) {
-            throw new AnimeflexApiError("The provider matched a different anime")
-        }
-        const stream = normalizeAnimeflexStream(episodeNumber, data)
-        if ((stream.videoSources?.length ?? 0) === 0) {
-            throw new AnimeflexApiError("No playable sources were found")
-        }
-        return stream
-    })())
-
-    const spanishAttempts = expectedTitles.length > 0
+    const attempts: Array<Promise<Onlinestream_EpisodeSource>> = expectedTitles.length > 0
         ? [
+            tracked("AnimeAV1", withProviderTimeout(9_000, providerSignal => (
+                getAnimeAv1ComStream(anilistId, episodeNumber, expectedTitles, providerSignal, false)
+            ))),
+            tracked("JKAnime", withProviderTimeout(7_000, providerSignal => (
+                getJkAnimeSpanishStream(anilistId, episodeNumber, expectedTitles, providerSignal)
+            ))),
+            tracked("TioAnime", withProviderTimeout(7_000, providerSignal => (
+                getTioAnimeStream(episodeNumber, expectedTitles, providerSignal, false)
+            ))),
             tracked("AnimeFLV", withProviderTimeout(8_500, providerSignal => (
                 getAnimeFlvSpanishStream(episodeNumber, expectedTitles, providerSignal)
-            ))),
-            tracked("JKAnime", withProviderTimeout(6_500, providerSignal => (
-                getJkAnimeSpanishStream(anilistId, episodeNumber, expectedTitles, providerSignal)
             ))),
             tracked("AnimeAV1", withProviderTimeout(9_000, providerSignal => (
                 getAnimeAv1SpanishStream(episodeNumber, expectedTitles, providerSignal)
             ))),
         ]
         : []
-    const exactAttempts = expectedTitles.length > 0
-        ? [
-            tracked("AniPub", withProviderTimeout(9_000, providerSignal => (
-                getAnipubStream(episodeNumber, expectedTitles, providerSignal)
-            ))),
-            ...legacyAttempts,
-        ]
-        : legacyAttempts
-    const attempts = [...spanishAttempts, ...exactAttempts]
     const successfulStreams: Array<{ priority: number; stream: Onlinestream_EpisodeSource }> = []
     const trackedAttempts = attempts.map((attempt, priority) => attempt.then(stream => {
         successfulStreams.push({ priority, stream })

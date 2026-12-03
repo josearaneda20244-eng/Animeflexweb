@@ -152,17 +152,35 @@ const ORDINAL_WORDS: Record<string, number> = {
 
 function extractSeasonNumber(title: string): number | null {
   const match =
-    title.match(/\b(\d+)(?:st|nd|rd|th)?\s+season\b/i) ??
-    title.match(/\bseason\s+(\d+)\b/i);
+    title.match(/\b(\d+)(?:st|nd|rd|th|ra|da|ta|ma|a|o)?\s+(?:season|temporada)\b/i) ??
+    title.match(/\b(?:season|temporada)\s+(\d+)\b/i);
   if (match?.[1]) return parseInt(match[1], 10);
-  const wordMatch = title.match(/\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+season\b/i);
-  return wordMatch?.[1] ? ORDINAL_WORDS[wordMatch[1].toLowerCase()] ?? null : null;
+  const wordMatch = title.match(/\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|primera|segunda|tercera|cuarta|quinta)\s+(?:season|temporada)\b/i);
+  if (wordMatch?.[1]) {
+    const sp: Record<string, number> = { primera: 1, segunda: 2, tercera: 3, cuarta: 4, quinta: 5 };
+    const lower = wordMatch[1].toLowerCase();
+    return ORDINAL_WORDS[lower] ?? sp[lower] ?? null;
+  }
+  const trailingNum = title.trim().match(/\s+([2-9])$/);
+  if (trailingNum?.[1]) return parseInt(trailingNum[1], 10);
+  const romanMatch = title.trim().match(/\s+(II|III|IV|V)(?:\b|:|$)/);
+  if (romanMatch?.[1]) {
+    const romanMap: Record<string, number> = { II: 2, III: 3, IV: 4, V: 5 };
+    return romanMap[romanMatch[1]] ?? null;
+  }
+  return null;
+}
+
+function extractPartNumber(title: string): number | null {
+  const m = title.match(/\b(?:part|parte|cour)\s+(\d+)\b/i) ?? title.match(/\b(\d+)(?:st|nd|rd|th|ra|da)\s+(?:part|parte|cour)\b/i);
+  return m ? parseInt(m[1], 10) : null;
 }
 
 function hasSpecificSeasonIntent(title: string): boolean {
   return (
     (extractSeasonNumber(title) ?? 1) > 1 ||
-    /\b(part|cour)\s+\d+\b/i.test(title) ||
+    (extractPartNumber(title) ?? 1) > 1 ||
+    /\bfinal\s+season\b|\bthe\s+final\b|\bkanketsu-hen\b/i.test(title) ||
     /\b(second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+year\b/i.test(title) ||
     /:\s*\S.+/.test(title)
   );
@@ -180,7 +198,11 @@ function titleMatchesRequestedSeason(requestedTitle: string, candidateTitles: un
   const candidates = getAllTitleTexts(candidateTitles);
   if (candidates.length === 0) return !hasSpecificSeasonIntent(requestedTitle);
 
-  const requestedSeason = extractSeasonNumber(requestedTitle);
+  const requestedSeason = extractSeasonNumber(requestedTitle) ?? 1;
+  const requestedPart = extractPartNumber(requestedTitle) ?? 1;
+  const requestedFinal = /\bfinal\s+season\b|\bkanketsu-hen\b/i.test(requestedTitle);
+  const requestedMovie = /\b(?:movie|film|pel[ií]cula|gekijouban)\b/i.test(requestedTitle);
+  const requestedOva = /\b(?:ova|oad|specials?|especiales?)\b/i.test(requestedTitle);
   const colonSuffix = requestedTitle.includes(":")
     ? normalizeComparableTitle(requestedTitle.split(":").slice(1).join(" "))
     : "";
@@ -191,27 +213,33 @@ function titleMatchesRequestedSeason(requestedTitle: string, candidateTitles: un
     if (!candidate) continue;
     if (candidate === requested) return true;
 
+    const candidateMovie = /\b(?:movie|film|pel[ií]cula|gekijouban)\b/i.test(candidateTitle);
+    const candidateOva = /\b(?:ova|oad|specials?|especiales?)\b/i.test(candidateTitle);
+    if (requestedMovie !== candidateMovie || requestedOva !== candidateOva) continue;
+
+    const candidateSeason = extractSeasonNumber(candidateTitle) ?? 1;
+    const candidatePart = extractPartNumber(candidateTitle) ?? 1;
+    const candidateFinal = /\bfinal\s+season\b|\bkanketsu-hen\b/i.test(candidateTitle);
+
+    if (candidatePart !== requestedPart) continue;
+    if (candidateFinal !== requestedFinal) {
+      const matchesLate = (candidateFinal && requestedSeason >= 4) || (requestedFinal && candidateSeason >= 4);
+      if (!matchesLate) continue;
+    } else if (candidateSeason !== requestedSeason) {
+      continue;
+    }
+
     if (hasSpecificSeasonIntent(requestedTitle)) {
-      const candidateSeason = extractSeasonNumber(candidateTitle);
-      if (requestedSeason && requestedSeason > 1) {
-        const sameSeason =
-          candidateSeason === requestedSeason ||
-          new RegExp(`\\b${requestedSeason}\\b`).test(candidate) ||
-          new RegExp(`\\b${requestedSeason}(st|nd|rd|th)\\b`).test(candidate);
-        if (!sameSeason) continue;
-        return true;
-      }
       if (suffixTokens.length > 0) {
         const commonSuffixTokens = suffixTokens.filter((token) => candidate.includes(token)).length;
         const required = Math.min(3, Math.ceil(suffixTokens.length / 2));
         if (commonSuffixTokens < required && computeTitleSimilarity(candidate, requested) < 0.78) continue;
       }
       if (computeTitleSimilarity(candidate, requested) >= 0.5) return true;
-      if (requestedSeason && candidate.includes(`${requestedSeason}`)) return true;
       continue;
     }
 
-    if (computeTitleSimilarity(candidate, requested) >= 0.5) return true;
+    if (computeTitleSimilarity(candidate, requested) >= 0.65) return true;
   }
 
   return false;
@@ -1149,91 +1177,105 @@ function buildEpisodesFromAnilistMeta(
  * to building a numbered episode list directly from AniList data so the
  * player always shows the correct anime's episodes.
  */
+type AniZipEpisodeMeta = {
+  title?: Record<string, string | undefined>;
+  overview?: string | null;
+  summary?: string | null;
+  image?: string | null;
+};
+
+/** AniZip: títulos e imágenes por episodio de ESA temporada (mapeado por AniList id). */
+async function fetchAniZipEpisodes(anilistId: string): Promise<{ count: number; byNumber: Map<number, AniZipEpisodeMeta> }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6_000);
+  try {
+    const resp = await fetch(`https://api.ani.zip/mappings?anilist_id=${encodeURIComponent(anilistId)}`, {
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return { count: 0, byNumber: new Map() };
+    const json = await resp.json() as { episodes?: Record<string, AniZipEpisodeMeta>; episodeCount?: number };
+    const byNumber = new Map<number, AniZipEpisodeMeta>();
+    for (const [key, value] of Object.entries(json.episodes ?? {})) {
+      // Solo episodios numerados ("1", "2"…); se ignoran especiales ("S1", "C1"…)
+      if (!/^\d+$/.test(key)) continue;
+      const n = Number(key);
+      if (n > 0) byNumber.set(n, value);
+    }
+    return { count: Number(json.episodeCount) || 0, byNumber };
+  } catch {
+    return { count: 0, byNumber: new Map() };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const episodesCache = new Map<string, { at: number; body: unknown }>();
+const EPISODES_CACHE_MS = 20 * 60 * 1000;
+
+/**
+ * Lista de episodios de un anime por AniList id.
+ * - Cantidad: AniList (episodios emitidos si está en emisión).
+ * - Títulos/imágenes: AniZip, que separa bien cada temporada.
+ *   (Antes se usaban AnimeKai y `streamingEpisodes` de AniList, que en series como
+ *   Jujutsu Kaisen T2 traen los episodios de la T1 y vienen desordenados.)
+ * - Siempre ordenada 1, 2, 3…
+ */
 router.get("/anime/episodes", async (req, res) => {
-  const anilistId = req.query.anilistId as string;
-  if (!anilistId) {
+  const anilistId = String(req.query.anilistId ?? "").trim();
+  if (!/^\d+$/.test(anilistId)) {
     res.status(400).json({ error: "Query param 'anilistId' is required" });
     return;
   }
+  const cached = episodesCache.get(anilistId);
+  if (cached && Date.now() - cached.at < EPISODES_CACHE_MS) {
+    res.json(cached.body);
+    return;
+  }
   try {
-    // Fetch AniList canonical metadata in parallel with AnimeKai
-    const [anilistMeta, kaiData] = await Promise.allSettled([
-      fetchAnilistBasicMeta(anilistId),
-      getAnilistWithKai().fetchAnimeInfo(anilistId),
+    const [metaResult, aniZip] = await Promise.all([
+      fetchAnilistBasicMeta(anilistId).catch(() => null),
+      fetchAniZipEpisodes(anilistId),
     ]);
+    const meta = metaResult;
 
-    const meta = anilistMeta.status === "fulfilled" ? anilistMeta.value : null;
-    const kai = kaiData.status === "fulfilled" ? kaiData.value : null;
+    const airedCount = meta?.nextAiringEpisode?.episode != null
+      ? Math.max(0, meta.nextAiringEpisode.episode - 1)
+      : null;
+    let count = airedCount ?? meta?.episodes ?? 0;
+    if (!count) count = aniZip.count || Math.max(0, ...aniZip.byNumber.keys());
 
-    if (!kai && !meta) {
+    // Último recurso: AnimeKai solo para saber CUÁNTOS episodios hay
+    if (!count) {
+      try {
+        const kai = await getAnilistWithKai().fetchAnimeInfo(anilistId);
+        count = Array.isArray((kai as any)?.episodes) ? (kai as any).episodes.length : 0;
+      } catch { /* sin datos */ }
+    }
+
+    if (!meta && !count) {
       res.status(500).json({ error: "Failed to fetch episode list" });
       return;
     }
 
-    // Determine whether AnimeKai returned the correct anime by comparing titles
-    let useKai = false;
-    if (kai && meta) {
-      const kaiTitle =
-        (typeof kai.title === "string"
-          ? kai.title
-          : (kai.title as any)?.english || (kai.title as any)?.romaji || "") as string;
-      const anilistTitle = meta.title?.english || meta.title?.romaji || "";
-      const score = computeTitleSimilarity(kaiTitle, anilistTitle);
-      // Also sanity-check episode count: if AnimeKai returned way more episodes
-      // than AniList knows about, it found a different (longer) anime.
-      const anilistCount = (meta.episodes ?? (meta.nextAiringEpisode?.episode != null ? meta.nextAiringEpisode.episode - 1 : null)) ?? 0;
-      const kaiCount = (kai.episodes as any[])?.length ?? 0;
-      const countOk = anilistCount === 0 || kaiCount === 0 || kaiCount <= anilistCount * 2;
-      useKai = score >= 0.5 && countOk && titleMatchesRequestedSeason(anilistTitle, kai.title);
-    } else if (kai && !meta) {
-      useKai = true;
-    }
+    count = Math.min(count, 3000);
+    const episodes = Array.from({ length: count }, (_, i) => {
+      const num = i + 1;
+      const z = aniZip.byNumber.get(num);
+      const title = z?.title?.es || z?.title?.en || z?.title?.["x-jat"] || `Episodio ${num}`;
+      return {
+        id: `${anilistId}-episode-${num}`,
+        number: num,
+        title,
+        image: z?.image ?? null,
+        description: z?.overview || z?.summary || undefined,
+      };
+    });
 
-    if (useKai) {
-      // For currently airing anime, AnimeKai (and AniList's planned total)
-      // may list episodes that haven't been released yet. Trim the list to
-      // what's actually aired according to AniList's nextAiringEpisode.
-      const airedCount =
-        meta?.nextAiringEpisode?.episode != null
-          ? Math.max(0, meta.nextAiringEpisode.episode - 1)
-          : null;
-      const kaiEpisodes = Array.isArray((kai as any).episodes)
-        ? (kai as any).episodes
-        : [];
-      let trimmedEpisodes = kaiEpisodes;
-      if (airedCount != null && kaiEpisodes.length > airedCount) {
-        // Sort by episode number (when available) and take the first airedCount.
-        trimmedEpisodes = [...kaiEpisodes]
-          .sort((a: any, b: any) => {
-            const an = Number(a?.number ?? 0);
-            const bn = Number(b?.number ?? 0);
-            return an - bn;
-          })
-          .filter((ep: any) => {
-            const n = Number(ep?.number ?? 0);
-            return n > 0 && n <= airedCount;
-          });
-        // Fallback: if filtering by number left it empty (numbers missing),
-        // just slice the first airedCount items.
-        if (trimmedEpisodes.length === 0) {
-          trimmedEpisodes = kaiEpisodes.slice(0, airedCount);
-        }
-      }
-      res.json({
-        ...kai,
-        episodes: trimmedEpisodes,
-        totalEpisodes: trimmedEpisodes.length,
-      });
-    } else {
-      // AnimeKai mapped the wrong anime — build episodes from AniList directly
-      const episodes = buildEpisodesFromAnilistMeta(anilistId, meta);
-      res.json({
-        id: anilistId,
-        title: meta?.title ?? {},
-        episodes,
-        totalEpisodes: episodes.length,
-      });
-    }
+    const body = { id: anilistId, title: meta?.title ?? {}, episodes, totalEpisodes: episodes.length };
+    episodesCache.set(anilistId, { at: Date.now(), body });
+    if (episodesCache.size > 2000) episodesCache.delete(episodesCache.keys().next().value as string);
+    res.json(body);
   } catch (err) {
     req.log.error({ err }, "Failed to fetch episodes");
     res.status(500).json({ error: "Failed to fetch episode list" });
